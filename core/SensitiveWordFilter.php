@@ -2,15 +2,79 @@
 /**
  * 敏感词过滤类
  * 基于DFA算法（确定有穷自动机）实现高效的敏感词匹配
- * 校园内容安全审核过滤系统
+ * 
+ * 修复版本：
+ * 1. 修复中文字符替换偏移量问题
+ * 2. 添加依赖注入支持，便于测试
+ * 3. 移除构造函数的数据库依赖，支持多种数据源
+ * 4. 添加可配置的审核规则
  * 
  * @package CampusContentAudit
- * @version 1.0.0
+ * @version 2.0.0
  */
+
+interface WordProviderInterface {
+    /**
+     * 获取敏感词列表
+     * @return array 格式：[['word' => '敏感词', 'risk_level' => 2, ...], ...]
+     */
+    public function getWords();
+}
+
+class ArrayWordProvider implements WordProviderInterface {
+    private $words;
+    
+    public function __construct(array $words) {
+        $this->words = $words;
+    }
+    
+    public function getWords() {
+        return $this->words;
+    }
+}
+
+class DatabaseWordProvider implements WordProviderInterface {
+    private $db;
+    private $loaded = false;
+    private $words = [];
+    
+    public function __construct($db = null) {
+        $this->db = $db;
+    }
+    
+    public function getWords() {
+        if ($this->loaded) {
+            return $this->words;
+        }
+        
+        try {
+            if ($this->db === null) {
+                if (!class_exists('Database')) {
+                    throw new RuntimeException('Database class not found');
+                }
+                $this->db = Database::getInstance();
+            }
+            
+            $this->words = $this->db->query(
+                'SELECT sw.*, wc.auto_block as category_auto_block, wc.risk_level as category_risk_level 
+                 FROM sensitive_words sw 
+                 LEFT JOIN word_categories wc ON sw.category_id = wc.id 
+                 WHERE sw.status = 1'
+            );
+            
+        } catch (Exception $e) {
+            error_log('敏感词库加载失败: ' . $e->getMessage());
+            $this->words = [];
+        }
+        
+        $this->loaded = true;
+        return $this->words;
+    }
+}
 
 class SensitiveWordFilter {
     /**
-     * 敏感词库根节点
+     * 敏感词库根节点 (Trie树)
      * @var array
      */
     private $root = [];
@@ -22,16 +86,25 @@ class SensitiveWordFilter {
     private $wordList = [];
     
     /**
-     * 是否已经构建树
-     * @var bool
+     * 敏感词提供者
+     * @var WordProviderInterface|null
      */
-    private $built = false;
+    private $wordProvider = null;
     
     /**
      * 敏感词替换字符
      * @var string
      */
     private $replaceChar = '*';
+    
+    /**
+     * 审核配置
+     * @var array
+     */
+    private $config = [
+        'high_risk_auto_block' => true,
+        'medium_risk_need_review' => true,
+    ];
     
     /**
      * 单例实例
@@ -42,21 +115,43 @@ class SensitiveWordFilter {
     /**
      * 获取单例实例
      * 
+     * @param WordProviderInterface|null $provider 敏感词提供者（用于依赖注入/测试）
      * @return SensitiveWordFilter
      */
-    public static function getInstance() {
+    public static function getInstance(WordProviderInterface $provider = null) {
         if (self::$instance === null) {
-            self::$instance = new self();
+            self::$instance = new self($provider);
         }
         return self::$instance;
     }
     
     /**
-     * 构造函数
-     * 私有化，防止直接实例化
+     * 重置单例（用于测试）
      */
-    private function __construct() {
-        $this->loadFromDatabase();
+    public static function resetInstance() {
+        self::$instance = null;
+    }
+    
+    /**
+     * 构造函数
+     * 
+     * @param WordProviderInterface|null $provider 敏感词提供者
+     */
+    public function __construct(WordProviderInterface $provider = null) {
+        $this->wordProvider = $provider;
+        
+        // 仅在提供了provider或已定义Database类时才加载
+        if ($provider !== null || $this->canUseDatabase()) {
+            $this->loadWords();
+        }
+    }
+    
+    /**
+     * 检查是否可以使用数据库
+     * @return bool
+     */
+    private function canUseDatabase() {
+        return class_exists('Database');
     }
     
     /**
@@ -65,35 +160,63 @@ class SensitiveWordFilter {
     private function __clone() {}
     
     /**
-     * 从数据库加载敏感词
+     * 设置审核配置
+     * 
+     * @param array $config 配置项
+     */
+    public function setConfig(array $config) {
+        $this->config = array_merge($this->config, $config);
+    }
+    
+    /**
+     * 设置敏感词提供者
+     * 
+     * @param WordProviderInterface $provider
+     */
+    public function setWordProvider(WordProviderInterface $provider) {
+        $this->wordProvider = $provider;
+    }
+    
+    /**
+     * 从提供者加载敏感词
      * 
      * @return void
      */
-    public function loadFromDatabase() {
-        try {
-            $db = Database::getInstance();
-            
-            // 查询所有启用的敏感词
-            $words = $db->query(
-                'SELECT sw.*, wc.auto_block as category_auto_block, wc.risk_level as category_risk_level 
-                 FROM sensitive_words sw 
-                 LEFT JOIN word_categories wc ON sw.category_id = wc.id 
-                 WHERE sw.status = 1'
-            );
-            
-            if (empty($words)) {
+    public function loadWords() {
+        $provider = $this->wordProvider;
+        
+        // 如果没有设置provider，尝试使用数据库
+        if ($provider === null) {
+            if ($this->canUseDatabase()) {
+                $provider = new DatabaseWordProvider();
+            } else {
                 return;
             }
-            
+        }
+        
+        $words = $provider->getWords();
+        
+        if (!empty($words)) {
             $this->wordList = $words;
-            
-            // 构建DFA树
             $this->buildTree($words);
-            $this->built = true;
-            
-        } catch (Exception $e) {
-            // 记录错误但不中断
-            error_log('敏感词库加载失败: ' . $e->getMessage());
+        }
+    }
+    
+    /**
+     * 从数组直接设置敏感词（用于测试）
+     * 
+     * @param array $words 敏感词数组
+     * @return void
+     */
+    public function setWordsFromArray(array $words) {
+        $this->clear();
+        
+        foreach ($words as $word) {
+            if (is_string($word)) {
+                $this->addWord($word);
+            } elseif (is_array($word) && isset($word['word'])) {
+                $this->addWord($word['word'], $word);
+            }
         }
     }
     
@@ -110,9 +233,20 @@ class SensitiveWordFilter {
             return;
         }
         
-        $this->wordList[] = array_merge(['word' => $word], $info);
-        $this->insertWord($word, $info);
-        $this->built = true;
+        // 检查是否已存在（避免重复）
+        $exists = false;
+        foreach ($this->wordList as $existing) {
+            $existingWord = is_array($existing) ? ($existing['word'] ?? '') : $existing;
+            if ($existingWord === $word) {
+                $exists = true;
+                break;
+            }
+        }
+        
+        if (!$exists) {
+            $this->wordList[] = array_merge(['word' => $word], $info);
+            $this->insertWord($word, $info);
+        }
     }
     
     /**
@@ -121,7 +255,7 @@ class SensitiveWordFilter {
      * @param array $words 敏感词数组
      * @return void
      */
-    public function addWords($words) {
+    public function addWords(array $words) {
         foreach ($words as $word) {
             if (is_array($word)) {
                 $this->addWord($word['word'] ?? '', $word);
@@ -137,7 +271,7 @@ class SensitiveWordFilter {
      * @param array $words 敏感词列表
      * @return void
      */
-    private function buildTree($words) {
+    private function buildTree(array $words) {
         $this->root = [];
         
         foreach ($words as $wordData) {
@@ -156,7 +290,7 @@ class SensitiveWordFilter {
      * @param array $info 词信息
      * @return void
      */
-    private function insertWord($word, $info = []) {
+    private function insertWord($word, array $info = []) {
         $current = &$this->root;
         $length = mb_strlen($word, 'UTF-8');
         
@@ -187,7 +321,7 @@ class SensitiveWordFilter {
      * @return bool|array 如果hasMatch为true返回bool，否则返回匹配结果
      */
     public function detect($text, $hasMatch = false) {
-        if (!$this->built || empty($this->root)) {
+        if (empty($this->root)) {
             return $hasMatch ? false : [];
         }
         
@@ -196,8 +330,14 @@ class SensitiveWordFilter {
             return $hasMatch ? false : [];
         }
         
-        $matches = [];
+        // 将文本转换为字符数组（多字节安全）
+        $chars = [];
         $length = mb_strlen($text, 'UTF-8');
+        for ($i = 0; $i < $length; $i++) {
+            $chars[] = mb_substr($text, $i, 1, 'UTF-8');
+        }
+        
+        $matches = [];
         
         for ($i = 0; $i < $length; $i++) {
             $current = $this->root;
@@ -206,7 +346,7 @@ class SensitiveWordFilter {
             $matchInfo = null;
             
             for ($j = $i; $j < $length; $j++) {
-                $char = mb_substr($text, $j, 1, 'UTF-8');
+                $char = $chars[$j];
                 
                 if (!isset($current[$char])) {
                     break;
@@ -223,7 +363,7 @@ class SensitiveWordFilter {
             
             // 如果找到匹配
             if ($matchEnd >= $matchStart && $matchInfo !== null) {
-                $matchWord = mb_substr($text, $matchStart, $matchEnd - $matchStart + 1, 'UTF-8');
+                $matchWord = implode('', array_slice($chars, $matchStart, $matchEnd - $matchStart + 1));
                 
                 $matches[] = [
                     'word' => $matchWord,
@@ -247,6 +387,7 @@ class SensitiveWordFilter {
     
     /**
      * 过滤文本，替换敏感词
+     * 修复版本：使用字符数组从后往前替换，避免偏移量问题
      * 
      * @param string $text 待过滤文本
      * @param string|null $replaceChar 替换字符
@@ -260,6 +401,13 @@ class SensitiveWordFilter {
         $matches = $this->detect($text);
         if (empty($matches)) {
             return $text;
+        }
+        
+        // 将文本转换为字符数组（多字节安全）
+        $chars = [];
+        $length = mb_strlen($text, 'UTF-8');
+        for ($i = 0; $i < $length; $i++) {
+            $chars[] = mb_substr($text, $i, 1, 'UTF-8');
         }
         
         // 按起始位置排序
@@ -277,7 +425,6 @@ class SensitiveWordFilter {
                 if ($match['start'] <= $last['end'] + 1) {
                     // 重叠或相邻，合并
                     $last['end'] = max($last['end'], $match['end']);
-                    $last['word'] = mb_substr($text, $last['start'], $last['end'] - $last['start'] + 1, 'UTF-8');
                     $merged[count($merged) - 1] = $last;
                 } else {
                     $merged[] = $match;
@@ -285,22 +432,23 @@ class SensitiveWordFilter {
             }
         }
         
-        // 替换敏感词
-        $result = $text;
-        $offset = 0;
-        
-        foreach ($merged as $match) {
-            $length = $match['end'] - $match['start'] + 1;
-            $replacement = str_repeat($replaceChar, $length);
+        // 从后往前替换，避免位置偏移问题
+        // 这是关键修复：从后往前替换，前面的索引不会受影响
+        for ($i = count($merged) - 1; $i >= 0; $i--) {
+            $match = $merged[$i];
+            $start = $match['start'];
+            $end = $match['end'];
+            $length = $end - $start + 1;
             
-            $result = mb_substr($result, 0, $match['start'] + $offset, 'UTF-8') .
-                      $replacement .
-                      mb_substr($result, $match['end'] + $offset + 1, null, 'UTF-8');
+            // 创建替换数组
+            $replacement = array_fill(0, $length, $replaceChar);
             
-            $offset += mb_strlen($replacement, 'UTF-8') - $length;
+            // 替换字符数组中的对应位置
+            array_splice($chars, $start, $length, $replacement);
         }
         
-        return $result;
+        // 重新组合为字符串
+        return implode('', $chars);
     }
     
     /**
@@ -356,10 +504,16 @@ class SensitiveWordFilter {
         $result['need_review'] = $needReview;
         
         // 根据风险等级和配置确定是否通过
-        if ($autoBlock || ($riskLevel >= 3 && HIGH_RISK_AUTO_BLOCK)) {
+        $highRiskAutoBlock = $this->config['high_risk_auto_block'] ?? 
+            (defined('HIGH_RISK_AUTO_BLOCK') ? HIGH_RISK_AUTO_BLOCK : true);
+        
+        $mediumRiskNeedReview = $this->config['medium_risk_need_review'] ?? 
+            (defined('MEDIUM_RISK_NEED_REVIEW') ? MEDIUM_RISK_NEED_REVIEW : true);
+        
+        if ($autoBlock || ($riskLevel >= 3 && $highRiskAutoBlock)) {
             $result['passed'] = false;
             $result['message'] = '内容包含违规敏感词，已被拦截';
-        } elseif ($needReview || ($riskLevel >= 2 && MEDIUM_RISK_NEED_REVIEW)) {
+        } elseif ($needReview || ($riskLevel >= 2 && $mediumRiskNeedReview)) {
             $result['passed'] = true;
             $result['need_review'] = true;
             $result['message'] = '内容需人工复审';
@@ -381,6 +535,15 @@ class SensitiveWordFilter {
     }
     
     /**
+     * 检查是否已加载敏感词
+     * 
+     * @return bool
+     */
+    public function isLoaded() {
+        return !empty($this->root);
+    }
+    
+    /**
      * 清空敏感词库
      * 
      * @return void
@@ -388,7 +551,6 @@ class SensitiveWordFilter {
     public function clear() {
         $this->root = [];
         $this->wordList = [];
-        $this->built = false;
     }
     
     /**
@@ -398,7 +560,7 @@ class SensitiveWordFilter {
      */
     public function reload() {
         $this->clear();
-        $this->loadFromDatabase();
+        $this->loadWords();
     }
     
     /**
@@ -409,5 +571,14 @@ class SensitiveWordFilter {
      */
     public function setReplaceChar($char) {
         $this->replaceChar = is_string($char) && strlen($char) > 0 ? $char[0] : '*';
+    }
+    
+    /**
+     * 获取Trie树结构（用于调试）
+     * 
+     * @return array
+     */
+    public function getTree() {
+        return $this->root;
     }
 }
